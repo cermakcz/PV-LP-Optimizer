@@ -193,6 +193,13 @@ asked to defend. Set-point = 0 hands those degrees of freedom back to the
 inverter — but only when the LP and the inverter actually agree on what
 "do nothing" means (see *Force-hold-import* below).
 
+**EV drawing more than planned.** A negative (export) set-point is
+reduced by however much the EV draws above what the LP planned for it,
+and stops at `0` (passive) rather than turning into an import. Without
+this the inverter would discharge the battery into the car to keep
+exporting the planned amount. Import set-points are never adjusted, so
+a car can't push grid draw past the planned import (and the main fuse).
+
 ### Force-PV-export toggle
 The default passive behaviour means morning PV ends up charging the battery
 even when the LP would rather sell it (e.g. a high-price morning followed
@@ -538,9 +545,11 @@ Plot both to see where the two diverge.
 `setpoint_w` is the grid set-point the planner *would* write for that slot
 under the rules in *Active vs passive control* (positive = import,
 negative = export; `0` = passive / hand control to the EMS). For the
-current slot it matches `sensor.pv_optimizer_planned_grid_setpoint`; the
-rest of the horizon is what the planner would write next if the LP plan
-holds. Use it directly as the chart series instead of re-implementing the
+current slot it is the LP's intent and matches
+`sensor.pv_optimizer_planned_grid_setpoint`, except while an EV draws
+more than planned: then the sensor shows the smaller export actually
+written (see *EV drawing more than planned*). The rest of the horizon is
+what the planner would write next if the LP plan holds. Use it directly as the chart series instead of re-implementing the
 predicates client-side.
 
 ## Development & tests

@@ -456,6 +456,49 @@ arbitrage to defend) the forced positive set-point produces the same
 physical behaviour as set-point `0`. The §8.3 projection mirrors the
 predicate so the displayed physical SoC stays flat.
 
+### 8.7 EV export set-point correction
+The set-point commands the grid meter, so whatever load the LP didn't
+plan for is covered by the battery. Slot-0 load comes from the §4.2
+median forecaster, which deliberately rejects EV spikes, so an unplanned
+EV draw is invisible to the export target the inverter defends: the
+battery discharges to keep exporting the planned `p_sell`.
+
+For the value written in slot 0 only, a negative set-point is corrected:
+
+```
+if setpoint < 0:
+    ev_excess = max(0, ev_measured_w − p_ev_chg_kw[0] · 1000)
+    setpoint  = min(0, setpoint + ev_excess)
+```
+
+- **Excess over plan.** With a target and deadline set, the LP already
+  models `p_ev_chg`, so only the draw above plan is unplanned.
+- **One-sided.** An EV drawing less than planned leaves the set-point
+  alone; the spare PV charges the battery.
+- **Saturates at 0.** A car eating the whole export target hands control
+  back to the inverter (passive), never a forced import.
+- **Export only.** A positive set-point is never corrected: adding the
+  EV on top of a planned import could exceed the main fuse. Passive `0`
+  stays `0`.
+
+The plan series (`setpoint_w` per slot) stays pure LP intent; only the
+written value is corrected. For the current slot the plan's `setpoint_w`
+can therefore show a larger export than
+`sensor.pv_optimizer_planned_grid_setpoint` while an EV draws above plan.
+The correction runs at planner cadence, so up to one `update_seconds`
+cycle of drain is accepted per plug-in. Non-EV unplanned load (oven,
+heat pump) is not corrected: an hourly LP slot can't be planned off an
+instantaneous reading.
+
+**Known gap: negative-price cheap-grid collision.** At the default
+`buy_price_threshold = 0`, the reactive path (§9.4) commands max EV
+current whenever `price_buy <= 0`, which is exactly when the LP
+force-charges the battery hardest. With no EV target, and auto-mode
+history stripping EV out of the load forecast, the EV draw is invisible
+to the positive set-point and the battery discharges into the car while
+the plan believes it is charging. The fix is current-side and is
+deliberately out of scope here.
+
 ## 9. EV Charging
 Optional, brand-agnostic wall-box control. Everything below is inert unless
 the six required config pieces from §6 are present. The design goal is that
@@ -879,7 +922,8 @@ changes coalesces into one solve, and the listener is registered via
     `soc_start_kwh`,
     `soc_physical_kwh`, `setpoint_w` (the §8.1 set-point the planner
     *would* write for that slot — slot 0 matches the realised
-    `planned_grid_setpoint`; the rest is what the planner would write
+    `planned_grid_setpoint` except while the §8.7 EV correction is
+    shrinking an export; the rest is what the planner would write
     next if the LP plan holds, suitable as a chart series without
     re-implementing the predicates).
   - `capacity_kwh`, `soc_min_kwh`, `soc_max_kwh`, `soc_health_kwh`:
