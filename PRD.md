@@ -915,7 +915,9 @@ changes coalesces into one solve, and the listener is registered via
 - `sensor.pv_optimizer_planned_feed_in` (`on`/`off`)
 - `sensor.pv_optimizer_expected_cost_horizon` (`your_currency`)
 - `sensor.pv_optimizer_savings_vs_passive` (`your_currency`; cost of doing nothing − optimal)
-- `sensor.pv_optimizer_plan` — state = next-slot set-point in kW.
+- `sensor.pv_optimizer_plan` — state = next-slot set-point in kW as
+  actually written (so it follows the §8.7 EV correction; the slot-0
+  `setpoint_w` attribute does not).
   Attributes:
   - `slots`: per-slot list with ISO-tagged `start`, `duration_h`,
     `p_buy_kw`, `p_sell_kw`, `p_chg_kw`, `p_dis_kw`, `p_ev_chg_kw`,

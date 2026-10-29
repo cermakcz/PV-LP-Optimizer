@@ -511,7 +511,7 @@ Up to six sensors are created so the plan is visible in HA dashboards:
 | `sensor.pv_optimizer_planned_feed_in`       | `on`/`off` for the upcoming slot. |
 | `sensor.pv_optimizer_expected_cost_horizon` | Total expected cost over the horizon (`your_currency`). |
 | `sensor.pv_optimizer_savings_vs_passive`    | Savings vs. doing nothing (battery idle), in `your_currency`. |
-| `sensor.pv_optimizer_plan`                  | State = next-slot set-point in kW; per-slot plan + battery params in attributes (see below). |
+| `sensor.pv_optimizer_plan`                  | State = next-slot set-point in kW as actually written (EV-corrected, unlike the slot-0 `setpoint_w` attribute); per-slot plan + battery params in attributes (see below). |
 | `sensor.pv_optimizer_load_forecast`         | Built-in load forecaster's next-slot kW; full `kw_per_slot` and `days_used_per_slot` in attributes. Only created when the built-in forecaster is active (no `load_forecast_entity` configured). |
 
 Five more appear when the EV feature is configured:

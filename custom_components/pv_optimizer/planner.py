@@ -308,7 +308,8 @@ class Planner:
         # under the §8.1 active-vs-passive rules (see the rationale there)
         # so the control path and the dashboard projection share a single
         # source of truth for the predicates. The feed-in switch follows
-        # the simpler "LP wants to sell in slot 0" predicate.
+        # the simpler "LP wants to sell in slot 0" predicate. The slot-0 value
+        # written is then EV-corrected (§8.7, below); the plan series is not.
         first = result.slots[0]
         setpoint_w = first.setpoint_w if first.setpoint_w is not None else 0.0
         # PRD §8.7: an export target was sized against a load forecast that

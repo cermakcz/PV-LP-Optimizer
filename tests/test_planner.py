@@ -2656,7 +2656,7 @@ def _add_ev_states(states: dict[str, StateView], *, ev_power: str,
 def _force_export_states(*, ev_power: str, target_kwh: str = "0",
                          deadline: str = "") -> dict[str, StateView]:
     # PV 5 kW every hour vs 1 kW load, toggle on -> LP sells 4 kW with the
-    # battery idle -> set-point -4000 (see the plan's fixture table).
+    # battery idle -> set-point -4000.
     pv_forecast = {(NOW + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00:00"): 5000.0
                    for h in range(4)}
     states = _states(pv_forecast=pv_forecast)
