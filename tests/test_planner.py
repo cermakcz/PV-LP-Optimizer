@@ -2618,9 +2618,193 @@ def test_ev_correction_leaves_import_setpoint_untouched() -> None:
 def test_ev_correction_saturates_at_zero_never_imports() -> None:
     sp = ev_corrected_setpoint_w(-2000.0, 6000.0, 0.0)
     assert sp == 0.0
-    assert sp <= 0.0
+    assert ev_corrected_setpoint_w(-2000.0, 50000.0, 0.0) == 0.0
 
 
 def test_ev_correction_ignores_negative_meter_reading() -> None:
     # Some meters report a few W negative while idle; that is not EV draw.
     assert ev_corrected_setpoint_w(-5000.0, -30.0, 0.0) == pytest.approx(-5000.0)
+
+
+def _export_ev_cfg():
+    from custom_components.pv_optimizer.planner import EVConfig
+    from custom_components.pv_optimizer.models import EVParams
+    return EVConfig(
+        params=EVParams(
+            max_charging_power_kw=7.2, max_charging_current_a=32.0,
+            min_charging_current_a=6.0, car_battery_kwh=60.0),
+        charger_state_entity="sensor.ev_state",
+        charging_power_entity="sensor.ev_power",
+        max_current_entity="number.ev_max_current",
+        mode_entity="select.pv_optimizer_ev_mode",
+        target_kwh_entity="number.pv_optimizer_ev_target_kwh",
+        deadline_entity="datetime.pv_optimizer_ev_deadline",
+    )
+
+
+def _add_ev_states(states: dict[str, StateView], *, ev_power: str,
+                   target_kwh: str = "0", deadline: str = "") -> dict[str, StateView]:
+    states["sensor.ev_state"] = StateView(state="Charging")
+    states["sensor.ev_power"] = StateView(state=ev_power)
+    states["number.ev_max_current"] = StateView(state="16")
+    states["select.pv_optimizer_ev_mode"] = StateView(state="auto")
+    states["number.pv_optimizer_ev_target_kwh"] = StateView(state=target_kwh)
+    states["datetime.pv_optimizer_ev_deadline"] = StateView(state=deadline)
+    return states
+
+
+def _force_export_states(*, ev_power: str, target_kwh: str = "0",
+                         deadline: str = "") -> dict[str, StateView]:
+    # PV 5 kW every hour vs 1 kW load, toggle on -> LP sells 4 kW with the
+    # battery idle -> set-point -4000 (see the plan's fixture table).
+    pv_forecast = {(NOW + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00:00"): 5000.0
+                   for h in range(4)}
+    states = _states(pv_forecast=pv_forecast)
+    states["input_boolean.force_export"] = StateView(state="on", attributes={})
+    return _add_ev_states(states, ev_power=ev_power,
+                          target_kwh=target_kwh, deadline=deadline)
+
+
+def _force_export_cfg(**overrides) -> PlannerConfig:
+    return _config(force_pv_export_entity="input_boolean.force_export",
+                   ev=_export_ev_cfg(), **overrides)
+
+
+def _grid_setpoint_writes(caller: FakeCaller) -> list[float]:
+    return [c[2]["value"] for c in caller.calls
+            if c[2].get("entity_id") == "number.grid_setpoint"]
+
+
+def test_step_corrects_export_setpoint_by_unplanned_ev_draw() -> None:
+    caller = FakeCaller()
+    cycle = Planner(_force_export_cfg(), FakeReader(_force_export_states(ev_power="3000")),
+                    caller).step(NOW)
+
+    first = cycle.result.slots[0]
+    assert first.p_ev_chg_kw == pytest.approx(0.0, abs=1e-3)   # no target -> LP knew nothing
+    assert cycle.applied_setpoint_w == pytest.approx(-1000.0, abs=1e-3)
+    assert _grid_setpoint_writes(caller) == [pytest.approx(-1000.0, abs=1e-3)]
+
+
+def test_step_keeps_plan_series_as_lp_intent() -> None:
+    # Spec §2.2: only the written value is corrected. The plan attribute
+    # stays pure LP intent so the chart series isn't smeared by a live read.
+    cycle = Planner(_force_export_cfg(), FakeReader(_force_export_states(ev_power="3000")),
+                    FakeCaller()).step(NOW)
+    assert cycle.result.slots[0].setpoint_w == pytest.approx(-4000.0, abs=1e-3)
+    assert cycle.applied_setpoint_w == pytest.approx(-1000.0, abs=1e-3)
+
+
+def test_step_reads_ev_power_in_kw() -> None:
+    states = _force_export_states(ev_power="3")
+    states["sensor.ev_power"] = StateView(state="3",
+                                          attributes={"unit_of_measurement": "kW"})
+    cycle = Planner(_force_export_cfg(), FakeReader(states), FakeCaller()).step(NOW)
+    assert cycle.applied_setpoint_w == pytest.approx(-1000.0, abs=1e-3)
+
+
+def test_step_subtracts_only_ev_draw_above_lp_plan() -> None:
+    # 2 kWh target due in 2 h -> LP plans 2 kW of EV in slot 0 and sells
+    # 2 kW (set-point -2000). The car draws 3 kW: only the 1 kW excess
+    # is unplanned.
+    deadline = (NOW + timedelta(hours=2)).isoformat() + "+00:00"
+    states = _force_export_states(ev_power="3000", target_kwh="2", deadline=deadline)
+    cycle = Planner(_force_export_cfg(), FakeReader(states), FakeCaller()).step(NOW)
+
+    first = cycle.result.slots[0]
+    assert first.p_ev_chg_kw == pytest.approx(2.0, abs=1e-3)
+    assert first.setpoint_w == pytest.approx(-2000.0, abs=1e-3)
+    assert cycle.applied_setpoint_w == pytest.approx(-1000.0, abs=1e-3)
+
+
+def test_step_leaves_export_alone_when_ev_draws_under_plan() -> None:
+    deadline = (NOW + timedelta(hours=2)).isoformat() + "+00:00"
+    states = _force_export_states(ev_power="1500", target_kwh="2", deadline=deadline)
+    cycle = Planner(_force_export_cfg(), FakeReader(states), FakeCaller()).step(NOW)
+
+    assert cycle.result.slots[0].p_ev_chg_kw == pytest.approx(2.0, abs=1e-3)
+    assert cycle.applied_setpoint_w == pytest.approx(-2000.0, abs=1e-3)
+
+
+def test_step_saturates_to_passive_and_keeps_feedin_on() -> None:
+    # EV eats more than the 4 kW export target -> set-point 0 (passive).
+    # Feed-in follows the LP's p_sell, not the corrected set-point, so it
+    # stays on and passive mode can still spill genuine surplus.
+    cycle = Planner(_force_export_cfg(), FakeReader(_force_export_states(ev_power="6000")),
+                    FakeCaller()).step(NOW)
+    assert cycle.applied_setpoint_w == 0.0
+    assert cycle.applied_feedin is True
+
+
+def test_step_passive_setpoint_stays_passive_with_ev_drawing() -> None:
+    # Same surplus, toggle off -> passive slot (set-point 0). A drawing EV
+    # must not turn it into a forced import.
+    pv_forecast = {(NOW + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00:00"): 5000.0
+                   for h in range(4)}
+    states = _add_ev_states(_states(pv_forecast=pv_forecast), ev_power="4000")
+    cycle = Planner(_config(ev=_export_ev_cfg()), FakeReader(states),
+                    FakeCaller()).step(NOW)
+    assert cycle.result.slots[0].setpoint_w == pytest.approx(0.0, abs=1e-3)
+    assert cycle.applied_setpoint_w == pytest.approx(0.0, abs=1e-3)
+
+
+def test_step_leaves_import_setpoint_untouched_with_ev_drawing() -> None:
+    # Default fixture: no PV, 1 kW load -> force-hold-import +1000.
+    states = _add_ev_states(_states(), ev_power="4000")
+    cycle = Planner(_config(ev=_export_ev_cfg()), FakeReader(states),
+                    FakeCaller()).step(NOW)
+    assert cycle.applied_setpoint_w == pytest.approx(1000.0, abs=1e-3)
+
+
+def test_step_corrects_force_discharge_like_force_export() -> None:
+    # The correction keys off the set-point sign alone, not on which §8.1
+    # branch produced it. Force-discharge fixture -> -3500; EV 1 kW -> -2500.
+    states = _states(
+        load_w=500.0,
+        buy=_hourly(value_at_noon=5.0, value_elsewhere=0.01),
+        sell=_hourly(value_at_noon=1.0, value_elsewhere=0.0),
+    )
+    _add_ev_states(states, ev_power="1000")
+    cycle = Planner(_config(ev=_export_ev_cfg()), FakeReader(states),
+                    FakeCaller()).step(NOW)
+
+    first = cycle.result.slots[0]
+    assert first.p_dis_kw > 1e-3 and first.p_sell_kw > 1e-3
+    assert first.setpoint_w == pytest.approx(-3500.0, abs=1e-3)
+    assert cycle.applied_setpoint_w == pytest.approx(-2500.0, abs=1e-3)
+
+
+def test_step_without_ev_config_is_uncorrected() -> None:
+    # cfg.ev is None: the EV power sensor isn't read at all, even if present.
+    states = _force_export_states(ev_power="3000")
+    cfg = _config(force_pv_export_entity="input_boolean.force_export")
+    cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
+    assert cycle.applied_setpoint_w == pytest.approx(-4000.0, abs=1e-3)
+
+
+def test_step_unavailable_ev_power_leaves_setpoint_uncorrected() -> None:
+    states = _force_export_states(ev_power="unavailable")
+    cycle = Planner(_force_export_cfg(), FakeReader(states), FakeCaller()).step(NOW)
+    assert cycle.applied_setpoint_w == pytest.approx(-4000.0, abs=1e-3)
+
+
+def test_step_dead_band_applies_to_corrected_setpoint() -> None:
+    states = _force_export_states(ev_power="0")
+    caller = FakeCaller()
+    planner = Planner(_force_export_cfg(setpoint_tolerance_w=200.0),
+                      FakeReader(states), caller)
+
+    planner.step(NOW)
+    assert _grid_setpoint_writes(caller) == [pytest.approx(-4000.0, abs=1e-3)]
+
+    # A ramping EV moves the corrected value by 100 W < 200 W: no rewrite.
+    states["sensor.ev_power"] = StateView(state="100")
+    cycle = planner.step(NOW + timedelta(minutes=5))
+    assert len(_grid_setpoint_writes(caller)) == 1
+    assert cycle.applied_setpoint_w == pytest.approx(-4000.0, abs=1e-3)
+
+    # A real step past the band is written.
+    states["sensor.ev_power"] = StateView(state="3000")
+    cycle = planner.step(NOW + timedelta(minutes=10))
+    assert _grid_setpoint_writes(caller)[-1] == pytest.approx(-1000.0, abs=1e-3)
+    assert cycle.applied_setpoint_w == pytest.approx(-1000.0, abs=1e-3)

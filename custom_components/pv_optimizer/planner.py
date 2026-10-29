@@ -311,6 +311,17 @@ class Planner:
         # the simpler "LP wants to sell in slot 0" predicate.
         first = result.slots[0]
         setpoint_w = first.setpoint_w if first.setpoint_w is not None else 0.0
+        # PRD §8.7: an export target was sized against a load forecast that
+        # can't see an unplanned EV draw, and the inverter would discharge
+        # the battery to defend it. Corrected here, not in
+        # ``_attach_physical_soc``, so the plan series stays LP intent. Own
+        # read because ``_apply_ev`` runs after the set-point write.
+        if self.config.ev is not None:
+            setpoint_w = ev_corrected_setpoint_w(
+                setpoint_w,
+                self._read_charging_power_w(self.config.ev.charging_power_entity),
+                first.p_ev_chg_kw,
+            )
         feedin = first.p_sell_kw > _FORCE_EPS
 
         prev_sp = self.last.applied_setpoint_w if self.last else None
