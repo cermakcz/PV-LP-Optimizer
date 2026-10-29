@@ -549,8 +549,9 @@ current slot it is the LP's intent and matches
 `sensor.pv_optimizer_planned_grid_setpoint`, except while an EV draws
 more than planned: then the sensor shows the smaller export actually
 written (see *EV drawing more than planned*). The rest of the horizon is
-what the planner would write next if the LP plan holds. Use it directly as the chart series instead of re-implementing the
-predicates client-side.
+what the planner would write next if the LP plan holds. Use it directly
+as the chart series instead of re-implementing the predicates
+client-side.
 
 ## Development & tests
 ```bash
