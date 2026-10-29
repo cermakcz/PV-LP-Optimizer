@@ -16,6 +16,7 @@ from custom_components.pv_optimizer.planner import (
     Planner,
     PlannerConfig,
     StateView,
+    ev_corrected_setpoint_w,
     naive_utc_to_iso,
 )
 
@@ -2577,3 +2578,49 @@ def test_probe_session_reset_in_planned_start_gate() -> None:
     p.step(NOW)
     # Gate behavior (idle handback) wins; probe session reset.
     _assert_session_cleared_cooldown_kept(p, stopped_at=stopped_at)
+
+
+# ---------------------------------------------------------------------------
+# EV export set-point correction (PRD §8.7). The grid set-point commands the
+# meter, so an EV draw the LP did not plan for is otherwise covered by the
+# battery. The pure rule is tested here; wiring tests follow below.
+# ---------------------------------------------------------------------------
+
+
+def test_ev_correction_shrinks_export_by_unplanned_draw() -> None:
+    assert ev_corrected_setpoint_w(-5000.0, 4000.0, 0.0) == pytest.approx(-1000.0)
+
+
+def test_ev_correction_subtracts_only_excess_over_plan() -> None:
+    # The LP already sized p_sell around 3 kW of planned EV charging;
+    # subtracting the full 4 kW would double-count it.
+    assert ev_corrected_setpoint_w(-5000.0, 4000.0, 3.0) == pytest.approx(-4000.0)
+
+
+def test_ev_correction_is_one_sided() -> None:
+    # EV under plan: the spare PV charges the battery. Benign; never
+    # speculate the export upward.
+    assert ev_corrected_setpoint_w(-5000.0, 2000.0, 3.0) == pytest.approx(-5000.0)
+
+
+def test_ev_correction_leaves_passive_setpoint_passive() -> None:
+    # The trap a `!= 0` gate would fall into: 0 -> +4000 would force a 4 kW
+    # import and break the hand-off to the inverter.
+    assert ev_corrected_setpoint_w(0.0, 4000.0, 0.0) == 0.0
+
+
+def test_ev_correction_leaves_import_setpoint_untouched() -> None:
+    # Breaker safety: grid draw stays at the planned import, the battery
+    # absorbs the EV. Correcting would draw p_buy + EV from the grid.
+    assert ev_corrected_setpoint_w(3000.0, 4000.0, 0.0) == pytest.approx(3000.0)
+
+
+def test_ev_correction_saturates_at_zero_never_imports() -> None:
+    sp = ev_corrected_setpoint_w(-2000.0, 6000.0, 0.0)
+    assert sp == 0.0
+    assert sp <= 0.0
+
+
+def test_ev_correction_ignores_negative_meter_reading() -> None:
+    # Some meters report a few W negative while idle; that is not EV draw.
+    assert ev_corrected_setpoint_w(-5000.0, -30.0, 0.0) == pytest.approx(-5000.0)

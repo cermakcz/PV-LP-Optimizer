@@ -1213,6 +1213,28 @@ def _lookup_forecast(mapping: dict[datetime, float], slot_start: datetime,
     return float(mapping.get(key, default))
 
 
+def ev_corrected_setpoint_w(setpoint_w: float, ev_measured_w: float,
+                            planned_ev_kw: float) -> float:
+    """Shrink an export set-point by the EV draw the LP did not plan for.
+
+    The set-point commands the grid meter, so the battery covers any load
+    the LP didn't see. Slot-0 load comes from a median forecaster that
+    rejects EV spikes (PRD §4.2), so an unplanned EV draw is exactly such a
+    load. See PRD §8.7.
+
+    - Export only: ``0`` must stay passive, and correcting an import would
+      add the EV on top of the planned grid draw (breaker risk).
+    - Excess over ``planned_ev_kw``: the LP already sized ``p_sell`` around
+      planned EV charging.
+    - One-sided: an EV under plan leaves the set-point alone.
+    - Saturates at ``0`` (passive) rather than crossing into import.
+    """
+    if setpoint_w >= 0.0:
+        return setpoint_w
+    ev_excess_w = max(0.0, ev_measured_w - planned_ev_kw * 1000.0)
+    return min(0.0, setpoint_w + ev_excess_w)
+
+
 def _attach_physical_soc(inputs: OptimizerInputs,
                          plan_slots: list[SlotPlan],
                          eps: float,
