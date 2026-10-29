@@ -2775,7 +2775,7 @@ def test_step_corrects_force_discharge_like_force_export() -> None:
 
 
 def test_step_without_ev_config_is_uncorrected() -> None:
-    # cfg.ev is None: the EV power sensor isn't read at all, even if present.
+    # cfg.ev is None: no correction is applied, even with the EV power sensor present.
     states = _force_export_states(ev_power="3000")
     cfg = _config(force_pv_export_entity="input_boolean.force_export")
     cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
