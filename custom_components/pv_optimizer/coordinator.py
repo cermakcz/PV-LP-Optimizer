@@ -11,8 +11,10 @@ import logging
 import time as _time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from functools import partial
+from typing import Any, Callable, TypeVar
 
+from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.history import state_changes_during_period
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.core import HomeAssistant, callback
@@ -43,6 +45,26 @@ class LoadForecasterOptions:
     weekday_aware: bool = False
 
 _LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+
+def _run_on_recorder_executor(hass: HomeAssistant, fn: Callable[..., _T],
+                              *args: Any, **kwargs: Any) -> _T:
+    """Run a blocking recorder query on the recorder's DB executor.
+
+    The readers below are called from ``Planner.step``, which runs in HA's
+    generic executor. HA warns when the database is touched from any thread
+    other than the recorder's own executor, so hop to the event loop, submit
+    the query there, and block this worker thread until it finishes.
+    Must not be called from the event loop thread (it would deadlock).
+    """
+    async def _job() -> _T:
+        return await get_instance(hass).async_add_executor_job(
+            partial(fn, *args, **kwargs)
+        )
+
+    return asyncio.run_coroutine_threadsafe(_job(), hass.loop).result()
 
 
 class _HassStateReader(StateReader):
@@ -90,7 +112,8 @@ class _HassHistoryReader(HistoryReader):
         # when the source entity has many state changes; surface that at
         # DEBUG so users can correlate slow cycles with history volume.
         t0 = _time.perf_counter()
-        states = state_changes_during_period(
+        states = _run_on_recorder_executor(
+            self._hass, state_changes_during_period,
             self._hass, start_aware, end_aware,
             entity_id=entity_id, include_start_time_state=True,
         ).get(entity_id, [])
@@ -153,7 +176,8 @@ class _HassStatsHistoryReader(HistoryReader):
         start_aware = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start
         end_aware = end.replace(tzinfo=timezone.utc) if end.tzinfo is None else end
         t0 = _time.perf_counter()
-        rows = statistics_during_period(
+        rows = _run_on_recorder_executor(
+            self._hass, statistics_during_period,
             self._hass, start_aware, end_aware,
             statistic_ids={entity_id}, period=self._period,
             units=None, types={"mean"},
@@ -279,8 +303,9 @@ class PvOptimizerCoordinator(DataUpdateCoordinator[PlanCycle]):
 
     async def _async_update_data(self) -> PlanCycle:
         # The LP solve is CPU-bound and synchronous; run in executor to avoid
-        # blocking the event loop. The history reader (also sync) is invoked
-        # transitively from planner.step in the same executor thread.
+        # blocking the event loop. The history readers (also sync) are invoked
+        # transitively from planner.step; they hand their DB queries to the
+        # recorder executor via ``_run_on_recorder_executor``.
         return await self.hass.async_add_executor_job(self._planner.step, datetime.utcnow())
 
     @callback
