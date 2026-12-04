@@ -87,7 +87,7 @@ Five steps in the UI:
 |---|---|
 | Entities | Sensor IDs for load, PV, grid, SoC, buy/sell prices (today + optional tomorrow), PV forecast, optional load forecast, optional **battery power** (signed; needed by the EV surplus probe), optional feed-in override, optional **force-PV-export** toggle; plus the `number` for the Victron grid set-point and the `switch` controlling feed-in. |
 | Battery  | Usable capacity (kWh), SoC min/max %, max charge/discharge power (kW), round-trip efficiencies, **cycle cost in your currency / kWh delivered out of the battery** — LCOS convention, booked on the discharge leg (≈ `battery_price / (cycles × usable_kWh × η_rt)`), optional **soft SoC health floor (%)** and **low-SoC dwell penalty (currency / kWh / h)** — see *Soft SoC health floor* below. |
-| Solver   | Slot length (default 60 min), horizon (default 24 h), update interval (default 5 min), max grid import/export (kW), set-point write tolerance (W), **minimum sell price (currency/kWh; default 0)** — see *Minimum sell price* below. |
+| Solver   | Slot length (default 60 min), horizon (default 24 h), update interval (default 5 min), max grid import/export (kW), set-point write tolerance (W), **minimum sell price (currency/kWh; default 0)** — see *Minimum sell price* below, **passive import at minimum SoC (default off)** — see *Force-hold-import* below. |
 | Load forecast | Lookback days (default 7), optional cap (kW; 0 = no cap), weekday-aware mode (default off). Skipped at runtime when an external `load_forecast_entity` was set in the Entities step. |
 | EV charging | All optional — leave blank to disable the feature entirely. Charger entity IDs (state, charging power, optional session energy, max-current `number`, optional start `switch`, optional native-mode entity + its *active* / *passive* option strings) and the static parameters (max charging power kW, max charging current A, min current A, cheap-grid price threshold, car battery kWh, current write tolerance, session-done power/duration), plus the curtailed-surplus probe's minimum-on floor, restart cooldown, SoC-drop budget and hard import threshold. See *EV charging* below. |
 
@@ -262,9 +262,25 @@ Both are silent plan violations: passive set-point `0` looks fine but the
 battery quietly empties. The fourth row in the table above fixes it: when
 the LP plans `p_buy > 0` with the battery idle, the planner pins the grid
 set-point to that planned import (positive, typically tracking load).
-Always-on, no toggle — when the predicate doesn't fire (e.g. battery
-already at the hard floor with no arbitrage to defend) the forced
-positive set-point produces the same physical behaviour as `0`.
+
+**Passive import at minimum SoC.** The planned import is the *forecast*
+load. With the battery at `SoC min` the forced set-point protects
+nothing, and when the real load is lower than the forecast the inverter
+charges the battery with the excess import — often at a high price. Turn
+on **passive import at minimum SoC** (Solver step, default off) to write
+set-point `0` in that situation: the inverter then imports exactly what
+the load needs. It applies when the measured SoC is within 1 percentage
+point of `SoC min`; above that, and whenever the LP deliberately charges
+from the grid, the planned set-point is written.
+
+Only the written value changes. The plan (`setpoint_w` per slot) keeps
+showing the planned imports, so for the current slot it can show an
+import while `sensor.pv_optimizer_planned_grid_setpoint` reads `0`.
+
+Enable it only if the inverter itself stops discharging at the
+configured `SoC min` (e.g. the Victron ESS minimum SoC is set to the
+same value). If the inverter's own floor is lower, set-point `0` lets it
+drain the battery below `SoC min`.
 
 ## EV charging
 Optional and brand-agnostic — the integration talks to your wall-box through

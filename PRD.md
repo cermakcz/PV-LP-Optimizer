@@ -304,7 +304,9 @@ Each coordinator tick:
    truth for the predicates — slot 0's derived set-point is exactly what
    step 5 writes.
 5. Write slot 0's set-point in **W** with sign per §5 via `number.set_value`
-   on the configured entity, subject to the dead-band.
+   on the configured entity, subject to the dead-band. Two corrections
+   apply to the written value only, not to the plan series: the EV export
+   correction (§8.7) and the opt-in passive import at minimum SoC (§8.6).
 6. Toggle the feed-in switch: ON iff `p_sell[0] > ε` and global feed-in is allowed.
 7. Apply EV control (§9) from the LP's slot 0 — always last, so it reads the
    latest first-slot price and what the rest of the plan already decided
@@ -450,11 +452,35 @@ force_hold_import := p_buy > ε ∧ p_chg < ε ∧ p_dis < ε
 
 The set-point pins the grid draw to the LP's planned import (positive,
 typically tracking load), which forces the inverter to cover the load
-from the grid and leaves the battery idle. Always-on, no toggle: when
-the predicate doesn't fire (e.g. battery already at hard floor with no
-arbitrage to defend) the forced positive set-point produces the same
-physical behaviour as set-point `0`. The §8.3 projection mirrors the
-predicate so the displayed physical SoC stays flat.
+from the grid and leaves the battery idle. The §8.3 projection mirrors
+the predicate so the displayed physical SoC stays flat.
+
+**Passive import at minimum SoC (opt-in).** The planned import is the
+*forecast* net load. With the battery at the hard floor the forced
+set-point has no benefit (the battery cannot discharge anyway) and one
+cost: when the real load is below the forecast, the inverter still
+imports the planned power and charges the battery with the excess, in a
+slot the LP chose not to charge in. The `passive_import_at_min_soc`
+option (default off) corrects the value written in slot 0:
+
+```
+at_min := soc_measured ≤ soc_min + 0.01 · capacity
+if passive_import_at_min_soc ∧ force_hold_import[0] ∧ at_min:
+    setpoint = 0
+```
+
+The inverter then imports exactly what the load needs. The
+1-percentage-point margin stops a SoC one sensor step above the floor
+from re-arming the forced import. A hold above the margin (health floor,
+energy kept for a pricier slot) and force-charge are unaffected.
+
+As in §8.7, the plan series (`setpoint_w` per slot) stays pure LP intent
+and keeps showing the planned import; only the written value, and so
+`sensor.pv_optimizer_planned_grid_setpoint`, is `0`.
+
+The option is opt-in because of case 2 above: it must only be enabled
+when the inverter itself stops discharging at the configured `soc_min`.
+Otherwise set-point `0` lets the inverter drain below it.
 
 ### 8.7 EV export set-point correction
 The set-point commands the grid meter, so whatever load the LP didn't
@@ -982,7 +1008,10 @@ Five further sensors are published **only when the EV feature is configured**
   floor gates only the cheap slots within the horizon; the soft SoC
   health floor (§8.5) — default penalty zero is a regression no-op,
   cheap charge slot pulls SoC up to the floor, strong sell opportunity
-  still allowed to dip below it.
+  still allowed to dip below it; passive import at minimum SoC (§8.6) —
+  option off writes the planned import, option on writes `0` at the
+  floor and on the margin while the plan series keeps the import, a
+  hold above the margin and force-charge at the floor are still written.
 - `load_forecaster.py` covered by `tests/test_load_forecaster.py` —
   median-based spike rejection, partial-history fallback, time-weighted
   bucket averaging, weekday filtering, result caching.
