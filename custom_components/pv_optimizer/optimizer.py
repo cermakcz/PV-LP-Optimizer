@@ -40,8 +40,14 @@ def _make_solver() -> "pulp.LpSolver":
     if _SOLVER_FACTORY is not None:
         return _SOLVER_FACTORY()
 
+    # Zero MIP gap for HiGHS: its defaults (1e-4 relative) are wider than
+    # the objective's tie-break regularizers (``eps_curt`` .. ``eps_ev_early``
+    # in ``solve``), so the solver may stop at a plan that cycles the
+    # battery for no economic gain — and the planner would then force that
+    # discharge. The model is small; proving optimality costs nothing
+    # measurable.
     candidates = (
-        ("HiGHS", lambda: pulp.HiGHS(msg=False)),
+        ("HiGHS", lambda: pulp.HiGHS(msg=False, gapRel=0.0, gapAbs=0.0)),
         ("PULP_CBC_CMD", lambda: pulp.PULP_CBC_CMD(msg=False)),
     )
     available = set(pulp.listSolvers(onlyAvailable=True))
