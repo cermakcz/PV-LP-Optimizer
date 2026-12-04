@@ -1022,6 +1022,88 @@ def test_force_hold_import_dormant_when_lp_discharges_battery() -> None:
     assert cycle.applied_setpoint_w == pytest.approx(0.0, abs=1e-3)
 
 
+# ---------------------------------------------------------------------------
+# Passive import at minimum SoC (opt-in correction of the written set-point).
+# At the floor the battery cannot discharge, so a forced import target only
+# adds forecast error: when the real load is below the forecast the inverter
+# charges the battery from the grid to defend the target. With the option on,
+# the value written for slot 0 is 0 and the inverter imports what the load
+# needs. The plan series still shows the planned import. Fixture battery:
+# 10 kWh, soc_min 1.0 kWh (10 %), margin 1 pp = 0.1 kWh.
+# ---------------------------------------------------------------------------
+
+
+def _hold_config(**overrides) -> PlannerConfig:
+    # Non-zero cycle cost makes "battery idle" strictly cheaper than an
+    # equal-energy round-trip, so the LP plan is unique.
+    cfg = _config(**overrides)
+    return replace(cfg, battery=replace(cfg.battery, cycle_cost_per_kwh=0.05))
+
+
+def test_hold_import_at_min_soc_still_written_when_option_off() -> None:
+    states = _states(soc_pct=10.0, load_w=1500.0)
+    cycle = Planner(_hold_config(), FakeReader(states), FakeCaller()).step(NOW)
+
+    assert cycle.applied_setpoint_w == pytest.approx(1500.0, abs=1e-3)
+
+
+def test_passive_import_at_min_soc_writes_zero_but_plan_shows_import() -> None:
+    states = _states(soc_pct=10.0, load_w=1500.0)
+    caller = FakeCaller()
+    cfg = _hold_config(passive_import_at_min_soc=True)
+    cycle = Planner(cfg, FakeReader(states), caller).step(NOW)
+
+    # Written value: passive.
+    assert cycle.applied_setpoint_w == pytest.approx(0.0, abs=1e-3)
+    writes = [c[2]["value"] for c in caller.calls
+              if c[2].get("entity_id") == "number.grid_setpoint"]
+    assert writes == [0.0]
+    assert cycle.applied_feedin is False
+    # Plan series: still the LP's planned import, slot 0 included.
+    for s in cycle.result.slots:
+        assert s.p_buy_kw == pytest.approx(1.5, abs=1e-3)
+        assert s.setpoint_w == pytest.approx(1500.0, abs=1e-3)
+
+
+def test_passive_import_applies_on_the_margin() -> None:
+    # 11 % is one sensor step above soc_min and exactly on the margin.
+    states = _states(soc_pct=11.0, load_w=1500.0)
+    cfg = _hold_config(passive_import_at_min_soc=True)
+    cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
+
+    assert cycle.result.slots[0].setpoint_w == pytest.approx(1500.0, abs=1e-3)
+    assert cycle.applied_setpoint_w == pytest.approx(0.0, abs=1e-3)
+
+
+def test_passive_import_option_keeps_hold_above_margin() -> None:
+    # 12 % is above the margin: the LP holds that energy on purpose, so the
+    # forced import must still be written.
+    states = _states(soc_pct=12.0, load_w=1500.0)
+    cfg = _hold_config(passive_import_at_min_soc=True)
+    cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
+
+    assert cycle.applied_setpoint_w == pytest.approx(1500.0, abs=1e-3)
+
+
+def test_passive_import_option_keeps_force_charge_at_min_soc() -> None:
+    # Slot 0 is very cheap, the rest is very expensive: the LP buys to charge.
+    # That is a deliberate grid→battery transfer, not load coverage.
+    states = _states(
+        soc_pct=10.0, load_w=1000.0,
+        buy=_hourly(value_at_noon=0.01, value_elsewhere=5.0),
+        sell=[0.0] * 24,
+    )
+    cfg = _hold_config(passive_import_at_min_soc=True)
+    cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
+
+    first = cycle.result.slots[0]
+    assert first.p_chg_kw > 1e-3
+    assert cycle.applied_setpoint_w > 1000.0
+    assert cycle.applied_setpoint_w == pytest.approx(
+        (first.p_buy_kw - first.p_sell_kw) * 1000.0, abs=1e-3,
+    )
+
+
 def test_planner_config_ev_optional_when_unset() -> None:
     """Existing planner construction with no EV inputs keeps working."""
     cfg = _config()

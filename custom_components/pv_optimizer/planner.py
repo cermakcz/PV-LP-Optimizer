@@ -47,6 +47,12 @@ _LOGGER = logging.getLogger(__name__)
 # which slots are "active" vs "passive".
 _FORCE_EPS = 1e-3
 
+# Margin above ``soc_min``, as a fraction of capacity, within which the
+# battery counts as "at minimum" for ``passive_import_at_min_soc``. One
+# percentage point covers integer-% SoC sensors and the small rise left by
+# an earlier over-import or a little PV. Not configurable on purpose.
+_MIN_SOC_MARGIN_FRAC = 0.01
+
 
 @dataclass
 class EVRuntimeState:
@@ -223,6 +229,13 @@ class PlannerConfig:
     # revenue (e.g. 0.1 CZK/kWh) doesn't justify exporting at all. 0.0
     # disables the floor entirely (any non-negative sell price is acceptable).
     min_sell_price_per_kwh: float = 0.0
+    # Opt-in correction of the written slot-0 set-point (PRD §8.6). When
+    # on, a slot in which the LP covers the load from the grid with the
+    # battery idle is written as 0 (passive) if the measured SoC is within
+    # ``_MIN_SOC_MARGIN_FRAC`` of ``soc_min``. The plan series is not
+    # changed. Enable only if the inverter itself stops discharging at
+    # the configured ``soc_min``.
+    passive_import_at_min_soc: bool = False
     # Cycle cadence; doubles as the trailing window for the slot-0 PV
     # smoothing helper so the active force-export branch reacts to clouds
     # at the same granularity it replans.
@@ -323,6 +336,12 @@ class Planner:
                 self._read_charging_power_w(self.config.ev.charging_power_entity),
                 first.p_ev_chg_kw,
             )
+        # PRD §8.6 (opt-in): at minimum SoC a forced import target only adds
+        # forecast error, so the written value goes passive. Like the §8.7
+        # correction above, this leaves the plan series as LP intent.
+        if self.config.passive_import_at_min_soc:
+            setpoint_w = passive_import_setpoint_w(
+                setpoint_w, first, inputs.initial_soc_kwh, self.config.battery)
         feedin = first.p_sell_kw > _FORCE_EPS
 
         prev_sp = self.last.applied_setpoint_w if self.last else None
@@ -1245,6 +1264,33 @@ def ev_corrected_setpoint_w(setpoint_w: float, ev_measured_w: float,
         return setpoint_w
     ev_excess_w = max(0.0, ev_measured_w - planned_ev_kw * 1000.0)
     return min(0.0, setpoint_w + ev_excess_w)
+
+
+def passive_import_setpoint_w(setpoint_w: float, plan_first: SlotPlan,
+                              soc_kwh: float, battery: BatteryParams) -> float:
+    """Return ``0`` for a hold-import slot when the battery is at minimum SoC.
+
+    Force-hold-import (PRD §8.6) writes the *forecast* net load as an
+    import target. At the floor the battery cannot discharge, so the
+    target protects nothing; it only makes the inverter charge the
+    battery from the grid whenever the real load is below the forecast.
+    Passive ``0`` lets the inverter import exactly what the load needs.
+
+    - Hold-import only (``p_buy > 0`` with the battery idle): a
+      force-charge is a deliberate grid→battery transfer and is kept.
+    - ``soc_kwh`` is the measured SoC. "At minimum" includes a margin of
+      ``_MIN_SOC_MARGIN_FRAC`` of capacity, so a reading one sensor step
+      above the floor does not re-arm the forced import. The ``1e-9``
+      absorbs float noise for a reading exactly on the margin.
+    - Applied to the written slot-0 value only; the plan series stays LP
+      intent, as for :func:`ev_corrected_setpoint_w`.
+    """
+    hold_import = (plan_first.p_buy_kw > _FORCE_EPS
+                   and plan_first.p_chg_kw < _FORCE_EPS
+                   and plan_first.p_dis_kw < _FORCE_EPS)
+    at_min = soc_kwh <= (battery.soc_min_kwh
+                         + _MIN_SOC_MARGIN_FRAC * battery.capacity_kwh + 1e-9)
+    return 0.0 if hold_import and at_min else setpoint_w
 
 
 def _attach_physical_soc(inputs: OptimizerInputs,
