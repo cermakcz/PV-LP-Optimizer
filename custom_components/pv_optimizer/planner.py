@@ -1332,9 +1332,10 @@ def _attach_physical_soc(inputs: OptimizerInputs,
       when the configured ``soc_min`` sits above the inverter's BMS
       floor). The native EMS would still drain the battery first in that
       case, silently violating the plan, so we explicitly pin the grid
-      setpoint to the planned import. When the predicate doesn't fire
-      (e.g. battery already at the hard floor) the forced positive
-      setpoint produces the same physical behaviour as setpoint 0.
+      setpoint to the planned import. At the hard floor that target only
+      adds forecast error, so ``Planner.step`` can write 0 instead for
+      slot 0 (opt-in, see ``passive_import_setpoint_w``); the plan series
+      built here is not affected.
 
     Per-slot behaviour:
 

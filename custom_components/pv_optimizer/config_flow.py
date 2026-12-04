@@ -117,6 +117,11 @@ _SOLVER_SCHEMA = vol.Schema({
     # the cycle-cost field above: bare "/kWh" + the Currency field on the
     # Battery screen for context.
     vol.Required(C.CONF_MIN_SELL_PRICE, default=C.DEFAULT_MIN_SELL_PRICE): _num(0.0, 100.0, 0.001, "/kWh"),
+    # Opt-in exception to force-hold-import: at minimum SoC, write
+    # set-point 0 instead of the forecast import. Only safe when the
+    # inverter itself stops discharging at the configured SoC min.
+    vol.Required(C.CONF_PASSIVE_IMPORT_AT_MIN_SOC,
+                 default=C.DEFAULT_PASSIVE_IMPORT_AT_MIN_SOC): BooleanSelector(),
 })
 
 

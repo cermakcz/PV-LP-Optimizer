@@ -184,6 +184,9 @@ async def async_setup_entry(hass, entry):  # type: ignore[no-untyped-def]
         setpoint_tolerance_w=float(data[C.CONF_SETPOINT_TOLERANCE_W]),
         min_sell_price_per_kwh=float(data.get(C.CONF_MIN_SELL_PRICE,
                                               C.DEFAULT_MIN_SELL_PRICE)),
+        passive_import_at_min_soc=bool(data.get(
+            C.CONF_PASSIVE_IMPORT_AT_MIN_SOC,
+            C.DEFAULT_PASSIVE_IMPORT_AT_MIN_SOC)),
         ev=ev_cfg,
     )
     cap_raw = float(data.get(C.CONF_LOAD_FORECAST_CAP_KW, C.DEFAULT_LOAD_FORECAST_CAP_KW))
