@@ -4,7 +4,7 @@
 
 **Goal:** Add an opt-in option that writes set-point `0` instead of a forced import when the LP plans pure load coverage from the grid and the battery is at minimum SoC.
 
-**Architecture:** The force-hold-import predicate in `_attach_physical_soc` (`planner.py`) gains one condition: with the option on, a slot whose projected SoC at slot start is within 1 percentage point of `soc_min` is not forced, so it takes the existing passive branch. The option is a boolean on `PlannerConfig`, exposed in the Solver step of the config/options flow.
+**Architecture:** The plan series is not changed. A pure function `passive_import_setpoint_w` in `planner.py` corrects only the set-point *written* for slot 0, in `Planner.step`, the same way as the existing `ev_corrected_setpoint_w`: when the option is on, slot 0 is a hold-import slot, and the measured SoC is within 1 percentage point of `soc_min`, the written value is `0`. The option is a boolean on `PlannerConfig`, exposed in the Solver step of the config/options flow.
 
 **Tech Stack:** Python 3.11+, PuLP + HiGHS, pytest, Home Assistant config flow (voluptuous).
 
@@ -24,12 +24,14 @@
 
 | File | Change |
 |---|---|
-| `custom_components/pv_optimizer/planner.py` | Margin constant, `PlannerConfig.passive_import_at_min_soc`, new keyword on `_attach_physical_soc`, pass-through in `Planner.step` |
+| `custom_components/pv_optimizer/planner.py` | Margin constant, `PlannerConfig.passive_import_at_min_soc`, new pure function `passive_import_setpoint_w`, one call in `Planner.step` |
 | `tests/test_planner.py` | Five new tests after the existing force-hold-import tests |
 | `custom_components/pv_optimizer/const.py` | `CONF_PASSIVE_IMPORT_AT_MIN_SOC`, `DEFAULT_PASSIVE_IMPORT_AT_MIN_SOC` |
 | `custom_components/pv_optimizer/config_flow.py` | Boolean field in `_SOLVER_SCHEMA` |
 | `custom_components/pv_optimizer/__init__.py` | Pass the option into `PlannerConfig` |
 | `PRD.md`, `README.md` | Document the option; correct the "same as set-point 0" claim |
+
+**Revision 2026-12-04:** the first version of this plan changed the predicate in `_attach_physical_soc`, which also zeroed the plan series. Changed on request: the plan keeps showing the planned imports and only the written slot-0 set-point is corrected.
 
 ---
 
@@ -38,11 +40,12 @@
 - [ ] **Step 1: Save the list of currently failing tests**
 
 ```bash
-.venv/bin/python -m pytest -q 2>&1 | grep '^FAILED' | sed 's/ - .*//' | sort > /tmp/pvlp_baseline_failures.txt
-wc -l /tmp/pvlp_baseline_failures.txt
+BASELINE=<a scratch file outside the repository>
+.venv/bin/python -m pytest -q 2>&1 | grep '^FAILED' | sed 's/ - .*//' | sort > "$BASELINE"
+wc -l < "$BASELINE"
 ```
 
-Expected: `21 /tmp/pvlp_baseline_failures.txt`
+Expected: `21`. Later steps reuse `$BASELINE`.
 
 ---
 
@@ -58,12 +61,13 @@ Insert in `tests/test_planner.py` directly after `test_force_hold_import_dormant
 
 ```python
 # ---------------------------------------------------------------------------
-# Passive import at minimum SoC (opt-in exception to force-hold-import).
+# Passive import at minimum SoC (opt-in correction of the written set-point).
 # At the floor the battery cannot discharge, so a forced import target only
 # adds forecast error: when the real load is below the forecast the inverter
 # charges the battery from the grid to defend the target. With the option on,
-# such a slot is passive (set-point 0) and the inverter imports what the load
-# needs. Fixture battery: 10 kWh, soc_min 1.0 kWh (10 %), margin 1 pp = 0.1 kWh.
+# the value written for slot 0 is 0 and the inverter imports what the load
+# needs. The plan series still shows the planned import. Fixture battery:
+# 10 kWh, soc_min 1.0 kWh (10 %), margin 1 pp = 0.1 kWh.
 # ---------------------------------------------------------------------------
 
 
@@ -74,54 +78,49 @@ def _hold_config(**overrides) -> PlannerConfig:
     return replace(cfg, battery=replace(cfg.battery, cycle_cost_per_kwh=0.05))
 
 
-def test_hold_import_at_min_soc_still_forced_when_option_off() -> None:
+def test_hold_import_at_min_soc_still_written_when_option_off() -> None:
     states = _states(soc_pct=10.0, load_w=1500.0)
     cycle = Planner(_hold_config(), FakeReader(states), FakeCaller()).step(NOW)
 
     assert cycle.applied_setpoint_w == pytest.approx(1500.0, abs=1e-3)
 
 
-def test_passive_import_at_min_soc_writes_zero_setpoint() -> None:
+def test_passive_import_at_min_soc_writes_zero_but_plan_shows_import() -> None:
     states = _states(soc_pct=10.0, load_w=1500.0)
+    caller = FakeCaller()
     cfg = _hold_config(passive_import_at_min_soc=True)
-    cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
+    cycle = Planner(cfg, FakeReader(states), caller).step(NOW)
 
-    # The LP plan is unchanged: buy for the load, battery idle.
-    first = cycle.result.slots[0]
-    assert first.p_buy_kw == pytest.approx(1.5, abs=1e-3)
-    assert first.p_chg_kw == pytest.approx(0.0, abs=1e-3)
-    assert first.p_dis_kw == pytest.approx(0.0, abs=1e-3)
-    # Only the set-point translation differs, for the whole horizon.
+    # Written value: passive.
     assert cycle.applied_setpoint_w == pytest.approx(0.0, abs=1e-3)
+    writes = [c[2]["value"] for c in caller.calls
+              if c[2].get("entity_id") == "number.grid_setpoint"]
+    assert writes == [0.0]
     assert cycle.applied_feedin is False
+    # Plan series: still the LP's planned import, slot 0 included.
     for s in cycle.result.slots:
-        assert s.setpoint_w == pytest.approx(0.0, abs=1e-3)
-        assert s.soc_physical_kwh == pytest.approx(1.0, abs=1e-3)
+        assert s.p_buy_kw == pytest.approx(1.5, abs=1e-3)
+        assert s.setpoint_w == pytest.approx(1500.0, abs=1e-3)
 
 
-def test_passive_import_within_margin_drains_to_min_soc() -> None:
+def test_passive_import_applies_on_the_margin() -> None:
     # 11 % is one sensor step above soc_min and exactly on the margin.
     states = _states(soc_pct=11.0, load_w=1500.0)
     cfg = _hold_config(passive_import_at_min_soc=True)
     cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
 
-    slots = cycle.result.slots
+    assert cycle.result.slots[0].setpoint_w == pytest.approx(1500.0, abs=1e-3)
     assert cycle.applied_setpoint_w == pytest.approx(0.0, abs=1e-3)
-    assert slots[0].soc_physical_kwh == pytest.approx(1.1, abs=1e-3)
-    # Passive slot: the inverter spends the margin on the load first.
-    assert slots[1].soc_physical_kwh == pytest.approx(1.0, abs=1e-3)
 
 
 def test_passive_import_option_keeps_hold_above_margin() -> None:
     # 12 % is above the margin: the LP holds that energy on purpose, so the
-    # forced import must stay.
+    # forced import must still be written.
     states = _states(soc_pct=12.0, load_w=1500.0)
     cfg = _hold_config(passive_import_at_min_soc=True)
     cycle = Planner(cfg, FakeReader(states), FakeCaller()).step(NOW)
 
-    slots = cycle.result.slots
     assert cycle.applied_setpoint_w == pytest.approx(1500.0, abs=1e-3)
-    assert slots[1].soc_physical_kwh == pytest.approx(1.2, abs=1e-3)
 
 
 def test_passive_import_option_keeps_force_charge_at_min_soc() -> None:
@@ -151,7 +150,7 @@ def test_passive_import_option_keeps_force_charge_at_min_soc() -> None:
 .venv/bin/python -m pytest -q tests/test_planner.py -k "min_soc or passive_import" 2>&1 | grep -E "passed|failed|Error"
 ```
 
-Expected: `test_hold_import_at_min_soc_still_forced_when_option_off` passes (it guards existing behaviour). The other four fail with `TypeError: PlannerConfig.__init__() got an unexpected keyword argument 'passive_import_at_min_soc'`.
+Expected: `test_hold_import_at_min_soc_still_written_when_option_off` passes (it guards existing behaviour). The other four fail with `TypeError: PlannerConfig.__init__() got an unexpected keyword argument 'passive_import_at_min_soc'`.
 
 - [ ] **Step 3: Add the margin constant**
 
@@ -171,119 +170,61 @@ _MIN_SOC_MARGIN_FRAC = 0.01
 In `PlannerConfig`, directly after the line `min_sell_price_per_kwh: float = 0.0`:
 
 ```python
-    # Opt-in exception to force-hold-import (PRD §8.6). When on, a slot in
-    # which the LP covers the load from the grid with the battery idle is
-    # left passive (set-point 0) if the SoC at slot start is within
-    # ``_MIN_SOC_MARGIN_FRAC`` of ``soc_min``. Enable only if the inverter
-    # itself stops discharging at the configured ``soc_min``.
+    # Opt-in correction of the written slot-0 set-point (PRD §8.6). When
+    # on, a slot in which the LP covers the load from the grid with the
+    # battery idle is written as 0 (passive) if the measured SoC is within
+    # ``_MIN_SOC_MARGIN_FRAC`` of ``soc_min``. The plan series is not
+    # changed. Enable only if the inverter itself stops discharging at
+    # the configured ``soc_min``.
     passive_import_at_min_soc: bool = False
 ```
 
-- [ ] **Step 5: Pass the option from `Planner.step`**
+- [ ] **Step 5: Add the pure function**
 
-Replace:
-
-```python
-        result = replace(result,
-                         slots=_attach_physical_soc(
-                             inputs, result.slots, _FORCE_EPS,
-                             force_pv_export_enabled=force_pv_export_enabled))
-```
-
-with:
+In `planner.py`, directly after the function `ev_corrected_setpoint_w` (before `_attach_physical_soc`):
 
 ```python
-        result = replace(result,
-                         slots=_attach_physical_soc(
-                             inputs, result.slots, _FORCE_EPS,
-                             force_pv_export_enabled=force_pv_export_enabled,
-                             passive_import_at_min_soc=(
-                                 self.config.passive_import_at_min_soc)))
+def passive_import_setpoint_w(setpoint_w: float, plan_first: SlotPlan,
+                              soc_kwh: float, battery: BatteryParams) -> float:
+    """Return ``0`` for a hold-import slot when the battery is at minimum SoC.
+
+    Force-hold-import (PRD §8.6) writes the *forecast* net load as an
+    import target. At the floor the battery cannot discharge, so the
+    target protects nothing; it only makes the inverter charge the
+    battery from the grid whenever the real load is below the forecast.
+    Passive ``0`` lets the inverter import exactly what the load needs.
+
+    - Hold-import only (``p_buy > 0`` with the battery idle): a
+      force-charge is a deliberate grid→battery transfer and is kept.
+    - ``soc_kwh`` is the measured SoC. "At minimum" includes a margin of
+      ``_MIN_SOC_MARGIN_FRAC`` of capacity, so a reading one sensor step
+      above the floor does not re-arm the forced import. The ``1e-9``
+      absorbs float noise for a reading exactly on the margin.
+    - Applied to the written slot-0 value only; the plan series stays LP
+      intent, as for :func:`ev_corrected_setpoint_w`.
+    """
+    hold_import = (plan_first.p_buy_kw > _FORCE_EPS
+                   and plan_first.p_chg_kw < _FORCE_EPS
+                   and plan_first.p_dis_kw < _FORCE_EPS)
+    at_min = soc_kwh <= (battery.soc_min_kwh
+                         + _MIN_SOC_MARGIN_FRAC * battery.capacity_kwh + 1e-9)
+    return 0.0 if hold_import and at_min else setpoint_w
 ```
 
-- [ ] **Step 6: Implement the rule in `_attach_physical_soc`**
+`BatteryParams` and `SlotPlan` are already imported in `planner.py`; confirm with `grep -n "^from .models import" -A 12 custom_components/pv_optimizer/planner.py` and add the missing name to that import if one is absent.
 
-Change the signature from:
+- [ ] **Step 6: Call it from `Planner.step`**
+
+Directly before the line `feedin = first.p_sell_kw > _FORCE_EPS`:
 
 ```python
-def _attach_physical_soc(inputs: OptimizerInputs,
-                         plan_slots: list[SlotPlan],
-                         eps: float,
-                         *,
-                         force_pv_export_enabled: bool = False) -> list[SlotPlan]:
+        # PRD §8.6 (opt-in): at minimum SoC a forced import target only adds
+        # forecast error, so the written value goes passive. Like the §8.7
+        # correction above, this leaves the plan series as LP intent.
+        if self.config.passive_import_at_min_soc:
+            setpoint_w = passive_import_setpoint_w(
+                setpoint_w, first, inputs.initial_soc_kwh, self.config.battery)
 ```
-
-to:
-
-```python
-def _attach_physical_soc(inputs: OptimizerInputs,
-                         plan_slots: list[SlotPlan],
-                         eps: float,
-                         *,
-                         force_pv_export_enabled: bool = False,
-                         passive_import_at_min_soc: bool = False) -> list[SlotPlan]:
-```
-
-In the docstring, replace the last two sentences of the Force-hold-import bullet:
-
-```
-      setpoint to the planned import. When the predicate doesn't fire
-      (e.g. battery already at the hard floor) the forced positive
-      setpoint produces the same physical behaviour as setpoint 0.
-```
-
-with:
-
-```
-      setpoint to the planned import. The import target is the *forecast*
-      net load, so at the floor it only adds forecast error: a real load
-      below the forecast makes the inverter charge the battery from the
-      grid. ``passive_import_at_min_soc`` (opt-in) therefore leaves such
-      a slot passive when the SoC at slot start is within
-      ``_MIN_SOC_MARGIN_FRAC`` of ``soc_min``.
-```
-
-In the body, replace:
-
-```python
-    bat = inputs.battery
-    soc = inputs.initial_soc_kwh
-    out: list[SlotPlan] = []
-```
-
-with:
-
-```python
-    bat = inputs.battery
-    soc = inputs.initial_soc_kwh
-    # Highest SoC that still counts as "at minimum". The 1e-9 absorbs
-    # float noise so a reading exactly on the margin (e.g. 11 % with
-    # soc_min 10 %) is inside it.
-    at_min_ceiling_kwh = (bat.soc_min_kwh
-                          + _MIN_SOC_MARGIN_FRAC * bat.capacity_kwh + 1e-9)
-    out: list[SlotPlan] = []
-```
-
-and replace:
-
-```python
-        force_hold_import = (sp.p_buy_kw > eps
-                             and sp.p_chg_kw < eps
-                             and sp.p_dis_kw < eps)
-```
-
-with:
-
-```python
-        hold_suppressed = (passive_import_at_min_soc
-                           and soc <= at_min_ceiling_kwh)
-        force_hold_import = (sp.p_buy_kw > eps
-                             and sp.p_chg_kw < eps
-                             and sp.p_dis_kw < eps
-                             and not hold_suppressed)
-```
-
-No other change is needed: a suppressed slot is not `active`, so it gets `setpoint_w = 0` and the existing passive-deficit projection drains it to `soc_min`.
 
 - [ ] **Step 7: Run the new tests**
 
@@ -296,7 +237,7 @@ Expected: `5 passed` (plus a deselected count).
 - [ ] **Step 8: Run the full suite and compare with the baseline**
 
 ```bash
-.venv/bin/python -m pytest -q 2>&1 | grep '^FAILED' | sed 's/ - .*//' | sort | diff - /tmp/pvlp_baseline_failures.txt && echo SAME_AS_BASELINE
+.venv/bin/python -m pytest -q 2>&1 | grep '^FAILED' | sed 's/ - .*//' | sort | diff - "$BASELINE" && echo SAME_AS_BASELINE
 ```
 
 Expected: `SAME_AS_BASELINE` and no diff output.
@@ -326,9 +267,9 @@ These modules import `homeassistant` and have no unit tests in this repository (
 In `const.py`, directly after `CONF_MIN_SELL_PRICE = "min_sell_price_per_kwh"`:
 
 ```python
-# Opt-in: leave a load-covering import slot passive (set-point 0) when the
-# battery is at minimum SoC, instead of forcing the forecast import. See
-# PRD §8.6.
+# Opt-in: write set-point 0 for a load-covering import slot when the
+# battery is at minimum SoC, instead of the forecast import. The plan
+# series is not changed. See PRD §8.6.
 CONF_PASSIVE_IMPORT_AT_MIN_SOC = "passive_import_at_min_soc"
 ```
 
@@ -379,7 +320,7 @@ with:
 
 ```bash
 .venv/bin/python -m py_compile custom_components/pv_optimizer/const.py custom_components/pv_optimizer/config_flow.py custom_components/pv_optimizer/__init__.py && echo COMPILED
-.venv/bin/python -m pytest -q 2>&1 | grep '^FAILED' | sed 's/ - .*//' | sort | diff - /tmp/pvlp_baseline_failures.txt && echo SAME_AS_BASELINE
+.venv/bin/python -m pytest -q 2>&1 | grep '^FAILED' | sed 's/ - .*//' | sort | diff - "$BASELINE" && echo SAME_AS_BASELINE
 ```
 
 Expected: `COMPILED` then `SAME_AS_BASELINE`.
@@ -398,21 +339,27 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
 ### Task 3: Documentation
 
 **Files:**
-- Modify: `PRD.md` (§8.1 table, §8.6, test list near the end)
-- Modify: `README.md` (configuration table, set-point table, *Force-hold-import* section)
+- Modify: `PRD.md` (§8 step list, §8.6, test list near the end)
+- Modify: `README.md` (configuration table, *Force-hold-import* section)
 
-- [ ] **Step 1: PRD §8.1 table**
+The §8.1 tables in both files are not changed: the plan predicates are the same.
 
-Replace the row:
+- [ ] **Step 1: PRD §8 step 5**
+
+Replace:
 
 ```
-| force-hold-import *(§8.6)* | `p_buy > ε ∧ p_chg < ε ∧ p_dis < ε` | `(p_buy − p_sell) · 1000` (positive) |
+5. Write slot 0's set-point in **W** with sign per §5 via `number.set_value`
+   on the configured entity, subject to the dead-band.
 ```
 
 with:
 
 ```
-| force-hold-import *(§8.6)* | `p_buy > ε ∧ p_chg < ε ∧ p_dis < ε`, unless suppressed at minimum SoC (opt-in, §8.6) | `(p_buy − p_sell) · 1000` (positive) |
+5. Write slot 0's set-point in **W** with sign per §5 via `number.set_value`
+   on the configured entity, subject to the dead-band. Two corrections
+   apply to the written value only, not to the plan series: the EV export
+   correction (§8.7) and the opt-in passive import at minimum SoC (§8.6).
 ```
 
 - [ ] **Step 2: PRD §8.6**
@@ -431,7 +378,7 @@ predicate so the displayed physical SoC stays flat.
 
 with:
 
-```
+````
 The set-point pins the grid draw to the LP's planned import (positive,
 typically tracking load), which forces the inverter to cover the load
 from the grid and leaves the battery idle. The §8.3 projection mirrors
@@ -443,25 +390,27 @@ set-point has no benefit (the battery cannot discharge anyway) and one
 cost: when the real load is below the forecast, the inverter still
 imports the planned power and charges the battery with the excess, in a
 slot the LP chose not to charge in. The `passive_import_at_min_soc`
-option (default off) removes this:
+option (default off) corrects the value written in slot 0:
 
 ```
-at_min            := soc[t] ≤ soc_min + 0.01 · capacity
-force_hold_import := p_buy > ε ∧ p_chg < ε ∧ p_dis < ε
-                     ∧ ¬(passive_import_at_min_soc ∧ at_min)
+at_min := soc_measured ≤ soc_min + 0.01 · capacity
+if passive_import_at_min_soc ∧ force_hold_import[0] ∧ at_min:
+    setpoint = 0
 ```
 
-`soc[t]` is the §8.3 physical SoC at slot start (the measured SoC for
-slot 0). A suppressed slot is passive: set-point `0`, and the projection
-drains any energy inside the margin to `soc_min`, as the inverter does.
-The 1-percentage-point margin stops a SoC one sensor step above the
-floor from re-arming the forced import. A hold above the margin (health
-floor, energy kept for a pricier slot) and force-charge are unaffected.
+The inverter then imports exactly what the load needs. The
+1-percentage-point margin stops a SoC one sensor step above the floor
+from re-arming the forced import. A hold above the margin (health floor,
+energy kept for a pricier slot) and force-charge are unaffected.
+
+As in §8.7, the plan series (`setpoint_w` per slot) stays pure LP intent
+and keeps showing the planned import; only the written value, and so
+`sensor.pv_optimizer_planned_grid_setpoint`, is `0`.
 
 The option is opt-in because of case 2 above: it must only be enabled
 when the inverter itself stops discharging at the configured `soc_min`.
 Otherwise set-point `0` lets the inverter drain below it.
-```
+````
 
 - [ ] **Step 3: PRD test list**
 
@@ -479,9 +428,9 @@ with:
   health floor (§8.5) — default penalty zero is a regression no-op,
   cheap charge slot pulls SoC up to the floor, strong sell opportunity
   still allowed to dip below it; passive import at minimum SoC (§8.6) —
-  option off keeps the forced import, option on writes `0` at the floor
-  and inside the margin, a hold above the margin and force-charge at
-  the floor stay forced.
+  option off writes the planned import, option on writes `0` at the
+  floor and on the margin while the plan series keeps the import, a
+  hold above the margin and force-charge at the floor are still written.
 ```
 
 - [ ] **Step 4: README configuration table**
@@ -498,21 +447,7 @@ with:
 **minimum sell price (currency/kWh; default 0)** — see *Minimum sell price* below, **passive import at minimum SoC (default off)** — see *Force-hold-import* below. |
 ```
 
-- [ ] **Step 5: README set-point table**
-
-Replace the row:
-
-```
-| Force-hold-import (`p_buy > 0` with battery idle) | `(p_buy − p_sell) · 1000` (positive) | `off` |
-```
-
-with:
-
-```
-| Force-hold-import (`p_buy > 0` with battery idle; not at minimum SoC when *passive import at minimum SoC* is on) | `(p_buy − p_sell) · 1000` (positive) | `off` |
-```
-
-- [ ] **Step 6: README *Force-hold-import* section**
+- [ ] **Step 5: README *Force-hold-import* section**
 
 Replace:
 
@@ -534,9 +469,13 @@ nothing, and when the real load is lower than the forecast the inverter
 charges the battery with the excess import — often at a high price. Turn
 on **passive import at minimum SoC** (Solver step, default off) to write
 set-point `0` in that situation: the inverter then imports exactly what
-the load needs. It applies when the SoC is within 1 percentage point of
-`SoC min`; above that, and whenever the LP deliberately charges from the
-grid, the forced set-point stays.
+the load needs. It applies when the measured SoC is within 1 percentage
+point of `SoC min`; above that, and whenever the LP deliberately charges
+from the grid, the planned set-point is written.
+
+Only the written value changes. The plan (`setpoint_w` per slot) keeps
+showing the planned imports, so for the current slot it can show an
+import while `sensor.pv_optimizer_planned_grid_setpoint` reads `0`.
 
 Enable it only if the inverter itself stops discharging at the
 configured `SoC min` (e.g. the Victron ESS minimum SoC is set to the
@@ -544,7 +483,7 @@ same value). If the inverter's own floor is lower, set-point `0` lets it
 drain the battery below `SoC min`.
 ```
 
-- [ ] **Step 7: Check that every replacement landed**
+- [ ] **Step 6: Check that every replacement landed**
 
 ```bash
 grep -c "passive_import_at_min_soc" PRD.md
@@ -554,7 +493,7 @@ grep -n "same physical behaviour as" PRD.md README.md
 
 Expected: first count ≥ 2, second count ≥ 3, and the third command prints nothing.
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
 git add PRD.md README.md

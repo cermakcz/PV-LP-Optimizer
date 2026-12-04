@@ -49,29 +49,29 @@ planner, so the new behaviour is opt-in.
 
 New planner option `passive_import_at_min_soc: bool = False`.
 
-In `_attach_physical_soc`, with `soc` the running projected SoC at slot
-start (already tracked by the function; for slot 0 it is the measured
-`initial_soc_kwh`):
+The plan is **not** changed. `_attach_physical_soc` keeps its predicates,
+so every slot of the plan series (slot 0 included) still shows the
+planned import in `setpoint_w`, and the §8.3 projection is unchanged.
+Only the set-point *written* for slot 0 is corrected, in `Planner.step`,
+the same way as the EV export correction (PRD §8.7):
 
 ```
-at_min            := soc ≤ soc_min_kwh + MIN_SOC_MARGIN_FRAC · capacity_kwh
-force_hold_import := p_buy > ε ∧ p_chg < ε ∧ p_dis < ε
-                     ∧ ¬(passive_import_at_min_soc ∧ at_min)
+hold_import := p_buy[0] > ε ∧ p_chg[0] < ε ∧ p_dis[0] < ε
+at_min      := initial_soc_kwh ≤ soc_min_kwh + MIN_SOC_MARGIN_FRAC · capacity_kwh
+written     := 0   if passive_import_at_min_soc ∧ hold_import ∧ at_min
+               else the §8.1 set-point (after the §8.7 EV correction)
 ```
 
+`initial_soc_kwh` is the measured SoC the cycle was solved with.
 `MIN_SOC_MARGIN_FRAC = 0.01` (one percentage point of capacity) is a
-module constant in `planner.py`, not a setting.
+module constant in `planner.py`, not a setting. The rule lives in a pure
+function, `passive_import_setpoint_w`, next to `ev_corrected_setpoint_w`.
 
 Consequences:
 
-- A suppressed slot takes the existing passive branch: `setpoint_w = 0`,
-  and the §8.3 projection discharges any energy inside the margin down
-  to `soc_min`. This matches the inverter, which uses that energy for
-  the load before it imports.
-- The rule is evaluated per slot on the projected SoC, so the plan
-  series and the written slot-0 set-point come from one predicate, as
-  for the other §8.1 branches.
-- Slot 0 uses the measured SoC and is re-evaluated every planner cycle.
+- The plan chart shows what the LP intends to import; the applied
+  set-point (`PlanCycle.applied_setpoint_w`) shows what was written.
+- The rule is re-evaluated every planner cycle on the measured SoC.
 - Force-charge, force-discharge and force-export are unchanged.
 - A hold-import above the margin is unchanged.
 - With the option off, behaviour is identical to today.
@@ -80,23 +80,24 @@ Consequences:
 
 Without a margin, an SoC one sensor step above `soc_min` (after a small
 over-import or a little PV) turns the forced import back on, and the
-over-import can repeat. With the margin the slot goes passive and the
-inverter spends that energy on the load. The cost is bounded: at most
-1 % of capacity that the LP planned to hold is discharged.
+over-import can repeat. With the margin the written set-point stays `0`
+and the inverter spends that energy on the load. The cost is bounded: at
+most 1 % of capacity that the LP planned to hold is discharged.
 
 ### 3.2 Interaction with other features
 
 - **Feed-in switch.** Unchanged; it follows `p_sell[0] > ε`, which is
   false in a hold-import slot.
-- **EV correction (§8.7).** Acts on negative set-points only. A
-  suppressed slot has set-point `0`, which the correction leaves alone.
+- **EV correction (§8.7).** Acts on negative set-points only; this rule
+  acts on a positive one. The two never apply to the same slot.
 - **LP-planned EV charging from the grid at the floor.** The LP plans
   `p_buy = load + p_ev` with the battery idle. With the option on the
-  set-point is `0` and the inverter imports what the house and the car
-  actually draw.
+  written set-point is `0` and the inverter imports what the house and
+  the car actually draw.
 - **Health floor (§8.5).** A hold at the health floor is above the
   margin (unless the user sets the health floor within 1 pp of
   `soc_min`), so it is still forced.
+- **Set-point dead-band.** Applies to the corrected value, as for §8.7.
 
 ## 4. Configuration
 
@@ -104,7 +105,7 @@ One boolean, `CONF_PASSIVE_IMPORT_AT_MIN_SOC = "passive_import_at_min_soc"`,
 default `False`, in the same config/options-flow step as
 `min_sell_price_per_kwh`. Wiring follows that parameter:
 `const.py` → `config_flow.py` → `__init__.py` → `PlannerConfig` →
-`_attach_physical_soc` (new keyword argument, default `False`).
+`Planner.step`.
 
 The field description states the precondition: enable it only if the
 inverter itself stops discharging at the configured minimum SoC.
@@ -116,22 +117,26 @@ sensor attribute.
 
 `tests/test_planner.py`:
 
-1. Option off: existing force-hold-import tests pass unchanged.
-2. Option on, SoC at `soc_min`, pure load coverage: slot-0 set-point is
-   `0`; every later hold-import slot is `0`; projected SoC stays at
-   `soc_min`.
-3. Option on, SoC inside the margin: slot-0 set-point is `0`; the
-   projection drains to `soc_min`.
-4. Option on, SoC above the margin, LP holds the battery (health floor):
-   the positive set-point is still written.
+1. Option off, SoC at `soc_min`: the planned import is written.
+2. Option on, SoC at `soc_min`, pure load coverage: the written
+   set-point is `0`; every slot of the plan series still shows the
+   planned import.
+3. Option on, SoC exactly on the margin: the written set-point is `0`.
+4. Option on, SoC above the margin: the planned import is written.
 5. Option on, force-charge slot with SoC at `soc_min`: the positive
    set-point is still written.
 
 ## 6. Documentation
 
-- PRD §8.1: note the exception on the force-hold-import row.
 - PRD §8.6: describe the option; correct the "same physical behaviour as
   set-point `0`" sentence.
-- PRD test list: add the new cases.
+- PRD §8 intro to the slot-0 write and the test list: mention the rule.
 - README: *Force-hold-import* section (same correction, plus the option)
   and the Solver row of the configuration table.
+
+## 7. Revision
+
+2026-12-04: the first version changed the predicate in
+`_attach_physical_soc`, which also zeroed the plan series. Changed on
+request so the plan keeps showing the planned imports and only the
+written slot-0 set-point is corrected.
